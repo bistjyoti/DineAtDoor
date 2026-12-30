@@ -27,11 +27,13 @@ const StoreContextProvider = (props) => {
         return savedOrders ? JSON.parse(savedOrders) : [];
     });
     
+    const [isManualLocation, setIsManualLocation] = useState(() => localStorage.getItem("isManualLocation") === "true");
+
     const [isFlashSaleActive, setIsFlashSaleActive] = useState(() => {
         return localStorage.getItem('isFlashSaleOn') === 'true';
     });
     
-    const url = process.env.VITE_API_URL || (
+    const url = import.meta.env.VITE_API_URL || (
         window.location.hostname === "localhost" 
             ? "http://localhost:4000" 
             : "https://dineatdoor.onrender.com"
@@ -65,16 +67,82 @@ const StoreContextProvider = (props) => {
 
     const fetchRestaurantList = useCallback(async (coords) => {
         try {
+            if (coords?.lat && coords?.lng) {
+                const nearbyRes = await axios.get(`${url}/api/restaurant/nearby`, {
+                    params: { lat: coords.lat, lng: coords.lng, maxDistance: 50 }
+                });
+                if (nearbyRes.data.success && nearbyRes.data.data?.length > 0) {
+                    setRestaurantList(nearbyRes.data.data);
+                    return;
+                }
+            }
             const response = await axios.get(`${url}/api/restaurant/list`);
             if (response.data.success && response.data.data?.length > 0) {
                 setRestaurantList(response.data.data);
                 return;
             }
-            await axios.get(`${url}/api/restaurant/sync-live`, { params: { lat: coords.lat, lng: coords.lng } });
+            await axios.get(`${url}/api/restaurant/sync-live`, { params: { lat: coords?.lat, lng: coords?.lng } });
             const refreshed = await axios.get(`${url}/api/restaurant/list`);
             if (refreshed.data.success) setRestaurantList(refreshed.data.data || []);
         } catch (error) { setRestaurantList([]); }
     }, [url]);
+
+    const reverseGeocode = useCallback(async (lat, lng) => {
+        try {
+            const res = await axios.get(`https://nominatim.openstreetmap.org/reverse`, {
+                params: { format: "json", lat, lon: lng }
+            });
+            const addr = res.data?.address;
+            const label = [addr?.suburb || addr?.neighbourhood || addr?.road, addr?.city || addr?.town || addr?.state]
+                .filter(Boolean)
+                .join(", ");
+            if (label) {
+                setCurrentLocation(label);
+                localStorage.setItem("savedLocation", label);
+            }
+        } catch (err) {
+            console.error("Reverse geocode failed:", err);
+        }
+    }, []);
+
+    const detectCurrentLocation = useCallback(() => {
+        if (!navigator.geolocation) return;
+        setIsManualLocation(false);
+        localStorage.setItem("isManualLocation", "false");
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
+                const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+                setIsManualLocation(true);
+                localStorage.setItem("isManualLocation", "true");
+                setLocationCoords(coords);
+                reverseGeocode(coords.lat, coords.lng);
+            },
+            (err) => console.warn("Geolocation permission/error:", err.message),
+            { enableHighAccuracy: true, timeout: 10000 }
+        );
+    }, [reverseGeocode, isManualLocation]);
+
+    const searchLocationByText = useCallback(async (query) => {
+        if (!query?.trim()) return false;
+        try {
+            const res = await axios.get(`https://nominatim.openstreetmap.org/search`, {
+                params: { format: "json", q: query, limit: 1 }
+            });
+            if (res.data?.length > 0) {
+                const hit = res.data[0];
+                const coords = { lat: parseFloat(hit.lat), lng: parseFloat(hit.lon) };
+                setIsManualLocation(true);
+                localStorage.setItem("isManualLocation", "true");
+                setLocationCoords(coords);
+                setCurrentLocation(hit.display_name.split(",").slice(0, 2).join(", "));
+                localStorage.setItem("savedLocation", hit.display_name.split(",").slice(0, 2).join(", "));
+                return true;
+            }
+        } catch (err) {
+            console.error("Location search failed:", err);
+        }
+        return false;
+    }, []);
 
     const addToCart = async (itemId) => {
         setCartItems((prev) => ({ ...prev, [itemId]: (prev[itemId] || 0) + 1 }));
@@ -127,10 +195,35 @@ const StoreContextProvider = (props) => {
         }
     }, [locationCoords, fetchRestaurantList]);
 
+    useEffect(() => {
+        if (!navigator.geolocation || isManualLocation) return;
+        const watchId = navigator.geolocation.watchPosition(
+            (pos) => {
+                const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+                setLocationCoords((prev) => {
+                    if (!prev) {
+                        reverseGeocode(next.lat, next.lng);
+                        return next;
+                    }
+                    const moved = Math.abs(prev.lat - next.lat) > 0.002 || Math.abs(prev.lng - next.lng) > 0.002;
+                    if (moved) {
+                        reverseGeocode(next.lat, next.lng);
+                        return next;
+                    }
+                    return prev;
+                });
+            },
+            () => {},
+            { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 }
+        );
+        return () => navigator.geolocation.clearWatch(watchId);
+    }, [reverseGeocode, isManualLocation]);
+
     const contextValue = {
         food_list, restaurant_list, cartItems, setCartItems, addToCart, removeFromCart, getTotalCartAmount,
         url, token, setToken, userRole, setUserRole, currentLocation, setCurrentLocation, 
-        locationCoords, setLocationCoords, orders, addOrderToAdmin, acceptOrder, 
+        locationCoords, setLocationCoords, detectCurrentLocation, searchLocationByText,
+        orders, addOrderToAdmin, acceptOrder, 
         isFlashSaleActive, toggleFlashSale
     };
 

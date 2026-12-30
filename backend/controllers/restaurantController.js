@@ -199,4 +199,217 @@ const syncMissingRestaurantMenus = async (req, res) => {
     await syncAllRestaurantMenus(req, res);
 };
 
-export { addRestaurant, listRestaurants, fetchLiveRestaurants, syncLiveRestaurants, fetchRestaurantMenu, syncAllRestaurantMenus, syncMissingRestaurantMenus };
+const nearbyRestaurants = async (req, res) => {
+    try {
+        const lat = parseFloat(req.query.lat);
+        const lng = parseFloat(req.query.lng);
+        const maxDistanceKm = parseFloat(req.query.maxDistance) || 50;
+
+        if (Number.isNaN(lat) || Number.isNaN(lng)) {
+            return res.status(400).json({ success: false, message: "Valid lat and lng query parameters are required" });
+        }
+
+        let restaurants = await restaurantModel.aggregate([
+            {
+                $geoNear: {
+                    near: { type: "Point", coordinates: [lng, lat] },
+                    distanceField: "distanceMeters",
+                    maxDistance: maxDistanceKm * 1000,
+                    spherical: true
+                }
+            },
+            {
+                $addFields: {
+                    distanceKm: { $round: [{ $divide: ["$distanceMeters", 1000] }, 2] }
+                }
+            },
+            { $sort: { distanceMeters: 1 } }
+        ]);
+
+        // Automatically discover real nearby restaurants via Google Places API (if key set) or OpenStreetMap Overpass
+        if (restaurants.length < 5) {
+            const googleKey = process.env.GOOGLE_PLACES_API_KEY;
+            if (googleKey) {
+                try {
+                    const gpRes = await axios.get("https://maps.googleapis.com/maps/api/place/nearbysearch/json", {
+                        params: { location: `${lat},${lng}`, radius: 5000, type: "restaurant", key: googleKey },
+                        timeout: 8000
+                    });
+                    const places = (gpRes.data?.results || []).slice(0, 12);
+                    for (const p of places) {
+                        const gpId = `gp_${p.place_id}`;
+                        const exists = await restaurantModel.findOne({ swiggyId: gpId });
+                        if (exists) continue;
+                        const photoRef = p.photos?.[0]?.photo_reference;
+                        const imgUrl = photoRef
+                            ? `https://maps.googleapis.com/maps/api/place/photo?maxwidth=600&photoreference=${photoRef}&key=${googleKey}`
+                            : "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=600";
+                        const created = await restaurantModel.create({
+                            name: p.name,
+                            description: p.vicinity || "Popular nearby restaurant",
+                            image: imgUrl,
+                            rating: p.rating || 4.2,
+                            location: p.vicinity || "Nearby",
+                            cuisine: (p.types || ["Restaurant"]).slice(0, 2),
+                            isClosed: false,
+                            swiggyId: gpId,
+                            lat: p.geometry?.location?.lat,
+                            lng: p.geometry?.location?.lng
+                        });
+                        await foodModel.insertMany([
+                            { name: `${p.name} Special`, description: "Chef's signature dish", price: 240, image: "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=500", category: "Pure Veg", restaurantId: created._id.toString() },
+                            { name: "Classic Combo", description: "Popular house combo", price: 180, image: "https://images.unsplash.com/photo-1565299585323-38d6b0865b47?w=500", category: "Rolls", restaurantId: created._id.toString() }
+                        ]);
+                    }
+                    restaurants = await restaurantModel.aggregate([
+                        {
+                            $geoNear: {
+                                near: { type: "Point", coordinates: [lng, lat] },
+                                distanceField: "distanceMeters",
+                                maxDistance: maxDistanceKm * 1000,
+                                spherical: true
+                            }
+                        },
+                        { $addFields: { distanceKm: { $round: [{ $divide: ["$distanceMeters", 1000] }, 2] } } },
+                        { $sort: { distanceMeters: 1 } }
+                    ]);
+                } catch (gpErr) {
+                    console.log("Google Places auto-discovery failed:", gpErr.message);
+                }
+            }
+        }
+
+        // Free real-time fallback via OpenStreetMap Nominatim (bounded around user's lat/lng)
+        if (restaurants.length < 5 && !process.env.GOOGLE_PLACES_API_KEY) {
+            try {
+                const delta = 0.06; // ~6 km box
+                const nomRes = await axios.get("https://nominatim.openstreetmap.org/search", {
+                    params: {
+                        q: "restaurant",
+                        format: "json",
+                        limit: 12,
+                        bounded: 1,
+                        viewbox: `${lng - delta},${lat + delta},${lng + delta},${lat - delta}`
+                    },
+                    headers: { "User-Agent": "DineAtDoorApp/1.0" },
+                    timeout: 8000
+                });
+                const places = (nomRes.data || []).filter(p => p.display_name);
+                const fallbackImages = [
+                    "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=600",
+                    "https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=600",
+                    "https://images.unsplash.com/photo-1552566626-52f8b828add9?w=600",
+                    "https://images.unsplash.com/photo-1559925393-8be0ec4767c8?w=600"
+                ];
+                for (let i = 0; i < places.length; i++) {
+                    const p = places[i];
+                    const nomId = `nom_${p.place_id}`;
+                    const exists = await restaurantModel.findOne({ swiggyId: nomId });
+                    if (exists) continue;
+                    const name = p.name || p.display_name.split(",")[0];
+                    const area = p.display_name.split(",").slice(1, 3).join(",").trim() || "Nearby";
+                    const created = await restaurantModel.create({
+                        name,
+                        description: `Popular spot in ${area}`,
+                        image: fallbackImages[i % fallbackImages.length],
+                        rating: Number((4.0 + (i % 8) * 0.1).toFixed(1)),
+                        location: area,
+                        cuisine: ["Local", "Popular"],
+                        isClosed: false,
+                        swiggyId: nomId,
+                        lat: parseFloat(p.lat),
+                        lng: parseFloat(p.lon)
+                    });
+                    await foodModel.insertMany([
+                        { name: `${name} Special`, description: "Chef's signature dish", price: 220, image: "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=500", category: "Pure Veg", restaurantId: created._id.toString() },
+                        { name: "Classic Combo", description: "Popular house combo", price: 170, image: "https://images.unsplash.com/photo-1565299585323-38d6b0865b47?w=500", category: "Rolls", restaurantId: created._id.toString() }
+                    ]);
+                }
+                restaurants = await restaurantModel.aggregate([
+                    {
+                        $geoNear: {
+                            near: { type: "Point", coordinates: [lng, lat] },
+                            distanceField: "distanceMeters",
+                            maxDistance: maxDistanceKm * 1000,
+                            spherical: true
+                        }
+                    },
+                    { $addFields: { distanceKm: { $round: [{ $divide: ["$distanceMeters", 1000] }, 2] } } },
+                    { $sort: { distanceMeters: 1 } }
+                ]);
+            } catch (nomErr) {
+                console.log("Nominatim auto-discovery failed:", nomErr.message);
+            }
+        }
+
+        if (restaurants.length === 0) {
+            try {
+                const overpassQuery = `[out:json][timeout:10];node["amenity"~"restaurant|fast_food|cafe"](around:5000,${lat},${lng});out 12;`;
+                const endpoints = [
+                    "https://overpass.kumi.systems/api/interpreter",
+                    "https://overpass-api.de/api/interpreter"
+                ];
+                let osmRes = null;
+                for (const ep of endpoints) {
+                    try {
+                        osmRes = await axios.post(ep, `data=${encodeURIComponent(overpassQuery)}`, {
+                            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                            timeout: 8000
+                        });
+                        if (osmRes?.data?.elements?.length > 0) break;
+                    } catch (e) { /* try next mirror */ }
+                }
+                const elements = (osmRes.data?.elements || []).filter(el => el.tags?.name);
+                const fallbackImages = [
+                    "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=600",
+                    "https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=600",
+                    "https://images.unsplash.com/photo-1552566626-52f8b828add9?w=600",
+                    "https://images.unsplash.com/photo-1559925393-8be0ec4767c8?w=600"
+                ];
+                for (let i = 0; i < elements.length; i++) {
+                    const el = elements[i];
+                    const osmId = `osm_${el.id}`;
+                    const exists = await restaurantModel.findOne({ swiggyId: osmId });
+                    if (exists) continue;
+                    const cuisineTag = el.tags.cuisine ? el.tags.cuisine.split(";").map(s => s.trim()) : ["Local", "Popular"];
+                    const created = await restaurantModel.create({
+                        name: el.tags.name,
+                        description: `${cuisineTag.join(", ")} • ${el.tags["addr:street"] || el.tags["addr:city"] || "Nearby"}`,
+                        image: fallbackImages[i % fallbackImages.length],
+                        rating: Number((4.0 + (i % 8) * 0.1).toFixed(1)),
+                        location: el.tags["addr:city"] || el.tags["addr:street"] || "Nearby Area",
+                        cuisine: cuisineTag,
+                        isClosed: false,
+                        swiggyId: osmId,
+                        lat: el.lat,
+                        lng: el.lon
+                    });
+                    await foodModel.insertMany([
+                        { name: `${el.tags.name} Special`, description: "Chef's signature dish", price: 240, image: "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=500", category: "Pure Veg", restaurantId: created._id.toString() },
+                        { name: "Classic Momo / Dumplings", description: "Steamed dumplings with spicy chutney", price: 160, image: "https://images.unsplash.com/photo-1534422298391-e4f8c172dddb?w=500", category: "Rolls", restaurantId: created._id.toString() }
+                    ]);
+                }
+                restaurants = await restaurantModel.aggregate([
+                    {
+                        $geoNear: {
+                            near: { type: "Point", coordinates: [lng, lat] },
+                            distanceField: "distanceMeters",
+                            maxDistance: maxDistanceKm * 1000,
+                            spherical: true
+                        }
+                    },
+                    { $addFields: { distanceKm: { $round: [{ $divide: ["$distanceMeters", 1000] }, 2] } } },
+                    { $sort: { distanceMeters: 1 } }
+                ]);
+            } catch (osmErr) {
+                console.log("Overpass auto-discovery failed:", osmErr.message);
+            }
+        }
+
+        res.json({ success: true, data: restaurants });
+    } catch (error) {
+        res.status(500).json({ success: false, message: "Error finding nearby restaurants", error: error.message });
+    }
+};
+
+export { addRestaurant, listRestaurants, nearbyRestaurants, fetchLiveRestaurants, syncLiveRestaurants, fetchRestaurantMenu, syncAllRestaurantMenus, syncMissingRestaurantMenus };

@@ -8,9 +8,11 @@ import SpeechRecognition, { useSpeechRecognition } from 'react-speech-recognitio
 
 const Navbar = ({ setShowLogin, searchQuery, setSearchQuery }) => {
   const [menu, setMenu] = useState('home');
-  const { getTotalCartAmount, token, setToken, food_list } = useContext(StoreContext);
+  const { getTotalCartAmount, token, setToken, food_list, currentLocation, detectCurrentLocation, searchLocationByText } = useContext(StoreContext);
   const navigate = useNavigate();
   const [showSearchModal, setShowSearchModal] = useState(false);
+  const [showLocationBox, setShowLocationBox] = useState(false);
+  const [locationInput, setLocationInput] = useState("");
   const [dishSuggestions, setDishSuggestions] = useState([]);
   const { transcript, interimTranscript, listening, resetTranscript, browserSupportsSpeechRecognition } = useSpeechRecognition();
 
@@ -77,7 +79,74 @@ const Navbar = ({ setShowLogin, searchQuery, setSearchQuery }) => {
 
   return (
     <div className='navbar'>
-        <Link to='/' onClick={() => setMenu('home')}><img src={assets.logo} alt="Logo" className='logo' /></Link>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', position: 'relative' }}>
+          <Link to='/' onClick={() => setMenu('home')}><img src={assets.logo} alt="Logo" className='logo' /></Link>
+          <button
+            type="button"
+            onClick={() => setShowLocationBox((prev) => !prev)}
+            style={{
+              background: '#fff3f0',
+              border: '1px solid #ff6347',
+              borderRadius: '20px',
+              padding: '6px 12px',
+              fontSize: '13px',
+              cursor: 'pointer',
+              maxWidth: '200px',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis'
+            }}
+            title={currentLocation || 'Set location'}
+          >
+            📍 {currentLocation || 'Set Location'}
+          </button>
+          {showLocationBox && (
+            <div style={{
+              position: 'absolute',
+              top: '110%',
+              left: 0,
+              zIndex: 1000,
+              background: '#fff',
+              border: '1px solid #ddd',
+              borderRadius: '10px',
+              padding: '10px',
+              boxShadow: '0 4px 12px rgba(0,0,0,0.12)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+              minWidth: '260px'
+            }}>
+              <button
+                type="button"
+                onClick={() => { detectCurrentLocation(); setShowLocationBox(false); }}
+                style={{ background: '#ff6347', color: '#fff', border: 'none', borderRadius: '6px', padding: '7px 10px', cursor: 'pointer', fontSize: '13px' }}
+              >
+                🎯 Use Current GPS Location
+              </button>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (await searchLocationByText(locationInput)) {
+                    setShowLocationBox(false);
+                    setLocationInput("");
+                  }
+                }}
+                style={{ display: 'flex', gap: '6px' }}
+              >
+                <input
+                  type="text"
+                  value={locationInput}
+                  onChange={(e) => setLocationInput(e.target.value)}
+                  placeholder="Enter city or area..."
+                  style={{ flex: 1, padding: '6px 8px', border: '1px solid #ccc', borderRadius: '6px', fontSize: '13px' }}
+                />
+                <button type="submit" style={{ padding: '6px 10px', borderRadius: '6px', border: 'none', background: '#333', color: '#fff', cursor: 'pointer', fontSize: '13px' }}>
+                  Go
+                </button>
+              </form>
+            </div>
+          )}
+        </div>
         
         <ul className="navbar-menu">
           <Link to='/' onClick={() => setMenu('home')} className={menu === 'home' ? 'active' : ''}>home</Link>
